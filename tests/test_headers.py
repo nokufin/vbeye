@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 from conftest import make_ctx, make_response
 
@@ -168,7 +170,6 @@ def test_permissions_policy():
     ("PHP/7.4.33", Severity.CRITICAL),
     ("PHP/8.0.30", Severity.CRITICAL),
     ("PHP/8.1.2", Severity.HIGH),
-    ("PHP/8.2", Severity.HIGH),
 ])
 def test_php_eol(value, severity):
     r = scan(headers_={"X-Powered-By": value})
@@ -177,10 +178,19 @@ def test_php_eol(value, severity):
     assert "headers.disclosure.x-powered-by" not in ids(r)
 
 
+@pytest.mark.parametrize("today,eol", [
+    (date(2026, 12, 31), False),
+    (date(2027, 1, 1), True),
+])
+def test_php_branch_is_eol_after_security_support_ends(today, eol):
+    f = headers._check_php_version({"x-powered-by": "PHP/8.2.30"}, today)
+    assert (f is not None) is eol
+
+
 def test_php_supported_version_is_disclosure_only():
     r = scan(headers_={"X-Powered-By": "PHP/8.4.1"})
     assert "headers.tech.php_eol" not in ids(r)
-    assert "headers.disclosure.x-powered-by" not in ids(r)
+    assert by_id(r, "headers.disclosure.x-powered-by")[0].severity == Severity.LOW
 
 
 def test_disclosure_with_version():

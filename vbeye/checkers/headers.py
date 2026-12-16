@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from urllib.parse import urlparse
 
 from vbeye.context import ScanContext
@@ -21,10 +22,11 @@ PHP_EOL_CRITICAL = (
     (7, 0), (7, 1), (7, 2), (7, 3), (7, 4),
     (8, 0),
 )
-PHP_EOL_HIGH = (
-    (8, 1),
-    (8, 2),
-)
+PHP_SECURITY_SUPPORT_END = {
+    (8, 1): date(2025, 12, 31),
+    (8, 2): date(2026, 12, 31),
+    (8, 3): date(2027, 12, 31),
+}
 
 HSTS_MIN_MAX_AGE = 15552000
 
@@ -244,7 +246,7 @@ def _check_permissions(h: dict) -> Finding | None:
     )
 
 
-def _check_php_version(h: dict) -> Finding | None:
+def _check_php_version(h: dict, today: date | None = None) -> Finding | None:
     v = h.get("x-powered-by", "")
     m = PHP_VERSION_RE.search(v)
     if not m:
@@ -265,13 +267,14 @@ def _check_php_version(h: dict) -> Finding | None:
             evidence=f"X-Powered-By: {v}",
             confidence=Confidence.VERIFIED,
         )
-    if branch in PHP_EOL_HIGH:
+    support_end = PHP_SECURITY_SUPPORT_END.get(branch)
+    if support_end and (today or date.today()) > support_end:
         return Finding(
             "headers.tech.php_eol",
             f"End-of-life PHP {version}",
             Severity.HIGH,
-            f"X-Powered-By reports PHP {version}. This branch recently reached end of security "
-            f"support and no longer receives fixes for new vulnerabilities.",
+            f"X-Powered-By reports PHP {version}. Security support for this branch ended on "
+            f"{support_end}, so new vulnerabilities are no longer fixed.",
             "Plan a short-term upgrade to a supported PHP branch and remove the X-Powered-By header.",
             evidence=f"X-Powered-By: {v}",
             confidence=Confidence.VERIFIED,
@@ -285,7 +288,7 @@ def _check_disclosure(h: dict) -> list[Finding]:
         v = h.get(key)
         if not v:
             continue
-        if key == "x-powered-by" and PHP_VERSION_RE.search(v):
+        if key == "x-powered-by" and _check_php_version(h):
             continue
         if VERSION_RE.search(v):
             out.append(

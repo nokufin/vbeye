@@ -104,6 +104,7 @@ class CheckerResult:
     findings: list[Finding] = field(default_factory=list)
     error: str | None = None
     meta: dict = field(default_factory=dict)
+    secrets: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {

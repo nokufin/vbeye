@@ -65,6 +65,8 @@ def build_parser(plugins: Sequence[OutputPlugin] = ()) -> argparse.ArgumentParse
     scan_group.add_argument("-t", "--timeout", type=int, default=15, metavar="SEC",
                             help="network timeout in seconds (default: 15)")
     scan_group.add_argument("-A", "--user-agent", metavar="UA", help="custom User-Agent header")
+    scan_group.add_argument("--no-scripts", action="store_true",
+                            help="do not download first-party JavaScript files; scan only the page itself")
 
     out_group = parser.add_argument_group("output")
     out_group.add_argument("-o", "--output", metavar="FILE", help="HTML report path (single target)")
@@ -73,6 +75,8 @@ def build_parser(plugins: Sequence[OutputPlugin] = ()) -> argparse.ArgumentParse
     out_group.add_argument("--json", nargs="?", const=AUTO, metavar="FILE",
                            help="write JSON results (path optional)")
     out_group.add_argument("--no-html", action="store_true", help="do not write an HTML report")
+    out_group.add_argument("--redact", action="store_true",
+                           help="mask the secrets vbeye found in the terminal and in every report")
     out_group.add_argument("-q", "--quiet", action="store_true", help="print only the result line and output paths")
     out_group.add_argument("--no-color", action="store_true", help="disable colored output")
     out_group.add_argument("--fail-on", choices=FAIL_ON_CHOICES, default="high",
@@ -145,6 +149,17 @@ def _print_findings(console: Console, report: ScanReport) -> None:
         for f in r.findings:
             table.add_row(Text(f.severity.value.upper(), style=SEVERITY_STYLE[f.severity]), f.title, f.check_id)
         console.print(table)
+        _print_secrets(console, r)
+
+
+def _print_secrets(console: Console, result: CheckerResult) -> None:
+    for f in result.findings:
+        if not f.check_id.startswith("source.secret."):
+            continue
+        # Decoded JWT payloads come from the target and could carry terminal escape sequences.
+        evidence = "".join(c if c.isprintable() or c == "\n" else "?" for c in f.evidence)
+        console.print(Text(f"\n{f.title}:", style=SEVERITY_STYLE[f.severity]))
+        console.print(Text(evidence), soft_wrap=True)
 
 
 def _run_single(args: argparse.Namespace, console: Console, plugins: Sequence[OutputPlugin]) -> int:
@@ -156,7 +171,8 @@ def _run_single(args: argparse.Namespace, console: Console, plugins: Sequence[Ou
         if not args.quiet:
             _print_module(console, name, result, elapsed)
 
-    report = scan(target, skip=args.skip, timeout=args.timeout, user_agent=args.user_agent, on_module=on_module)
+    report = scan(target, skip=args.skip, timeout=args.timeout, user_agent=args.user_agent,
+                  scripts=not args.no_scripts, redact=args.redact, on_module=on_module)
 
     if args.quiet:
         console.print(f"{report.grade} {report.score}/100 {report.target}")

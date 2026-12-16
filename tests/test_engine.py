@@ -61,6 +61,21 @@ def test_scan_skip(fake_checkers):
     assert [r.name for r in report.results] == ["headers", "source"]
 
 
+def test_scan_sets_script_fetcher_by_default(fake_checkers):
+    calls = fake_checkers()
+    engine.scan("example.com", timeout=7, user_agent="UA")
+    fetcher = calls[0][1].script_fetcher
+    assert fetcher.func is engine.fetch_scripts
+    assert fetcher.keywords == {"timeout": 7, "user_agent": "UA"}
+
+
+@pytest.mark.parametrize("kwargs", [{"scripts": False}, {"skip": ["source"]}])
+def test_scan_without_script_fetching(fake_checkers, kwargs):
+    calls = fake_checkers()
+    engine.scan("example.com", **kwargs)
+    assert calls[0][1].script_fetcher is None
+
+
 def test_checker_exception_becomes_error(fake_checkers):
     fake_checkers(ssl={"raises": RuntimeError("boom")})
     report = engine.scan("example.com")

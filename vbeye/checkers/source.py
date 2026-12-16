@@ -8,20 +8,34 @@ from urllib.parse import urljoin, urlparse
 import tldextract
 from bs4 import BeautifulSoup
 
+from vbeye import retirejs
 from vbeye.context import ScanContext
 from vbeye.cookies import is_likely_session_cookie, iter_set_cookie_headers
-from vbeye.scoring import CheckerResult, Confidence, Finding, Severity
+from vbeye.net import Script
+from vbeye.scoring import SEVERITY_RANK, CheckerResult, Confidence, Finding, Severity
 
 HIGH_CONFIDENCE_SECRETS = [
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Slack token", re.compile(r"\bxox[abprs]-[0-9A-Za-z\-]{10,}")),
-    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |)PRIVATE KEY-----")),
+    ("Private key block", re.compile(
+        r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |)PRIVATE KEY-----"
+        r"(?:[\s\S]{0,8000}?-----END [A-Z ]*PRIVATE KEY-----)?"
+    )),
     ("GitHub PAT", re.compile(r"\bghp_[A-Za-z0-9]{36}\b")),
     ("Stripe secret key", re.compile(r"\bsk_(?:test|live)_[A-Za-z0-9]{24,}\b")),
 ]
 
 # Same AIza format is used for public, referrer-restricted browser keys (Maps, YouTube) and server keys.
-GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")
+# Lookahead instead of a trailing \b, which fails when a key ends in "-".
+GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{35}(?![0-9A-Za-z\-_])")
+
+# Firebase web config keys identify the project and are public by design (firebase.google.com/docs/projects/api-keys).
+FIREBASE_API_KEY_PREFIX_RE = re.compile(r"""(?<![A-Za-z0-9_])apiKey\\?["']?\s*:\s*\\?["'`]$""")
+FIREBASE_CONFIG_FIELD_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:authDomain|projectId|messagingSenderId|storageBucket|databaseURL)\\?["']?\s*:"""
+)
+FIREBASE_INIT_RE = re.compile(r"initializeApp\s*\(\s*$")
+FIREBASE_OBJECT_MAX_CHARS = 1000
 
 JWT_PATTERN_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")
 
@@ -104,6 +118,18 @@ LIBRARY_PATTERNS = {
     "angularjs": re.compile(r"(?i)(?<![\w.-])(?:angular\.js|angularjs|angular)[@/-]v?(1\.\d+(?:\.\d+)?)(?![\w-])"),
 }
 
+MAX_SCRIPTS = 20
+SCRIPT_TYPES = {"", "text/javascript", "application/javascript", "module", "text/ecmascript", "application/ecmascript"}
+
+# Lowest first. Capped at HIGH: a version match does not prove the flaw is exploitable.
+RETIRE_SEVERITY = {
+    "low": Severity.LOW,
+    "medium": Severity.MEDIUM,
+    "high": Severity.HIGH,
+    "critical": Severity.HIGH,
+}
+MAX_LIB_IDENTIFIERS = 6
+
 LIBRARY_FILE_PATTERNS = {
     "jquery": re.compile(r"(?i)(?:^|/)jquery(?:\.min)?\.js(?:$|[?#])"),
     "bootstrap": re.compile(r"(?i)(?:^|/)bootstrap(?:\.bundle)?(?:\.min)?\.(?:js|css)(?:$|[?#])"),
@@ -152,18 +178,20 @@ def run(ctx: ScanContext) -> CheckerResult:
     _check_form_security(soup, final_url, is_https, result)
     _check_inline_code(soup, result)
     _check_comments(html, result)
-    _check_secrets(html, result)
-    _check_vulnerable_libs(soup, result)
+    scripts = _fetch_first_party_scripts(ctx, soup, final_url, result)
+    _check_secrets([(None, html)] + [(sc.url, sc.text) for sc in scripts], result)
+    _check_vulnerable_libs(soup, final_url, scripts, result)
     _check_stale_analytics(html, result)
     _check_csrf_token_hint(soup, resp, result)
 
     if not result.findings:
+        scanned = f"HTML and {len(scripts)} first-party script(s)" if scripts else "HTML"
         result.findings.append(
             Finding(
                 "source.ok",
                 "No source-level issues found",
                 Severity.OK,
-                "The served HTML did not contain any of the checked issues.",
+                f"The served {scanned} did not contain any of the checked issues.",
                 confidence=Confidence.VERIFIED,
             )
         )
@@ -229,6 +257,48 @@ def _is_external(base: str, href: str) -> bool:
     except Exception:
         return False
     return bool(base_root) and bool(ref_root) and ref_root != base_root
+
+
+def _first_party_script_urls(soup: BeautifulSoup, base: str) -> list[str]:
+    raw: list[str] = []
+    for el in soup.find_all("script", src=True):
+        if (el.get("type") or "").strip().lower() in SCRIPT_TYPES:
+            raw.append(el["src"])
+    for el in soup.find_all("link", href=True):
+        rels = _link_rels(el)
+        if "modulepreload" in rels or ("preload" in rels and (el.get("as") or "").lower() == "script"):
+            raw.append(el["href"])
+
+    urls: dict[str, None] = {}
+    for src in raw:
+        src = src.strip()
+        if not src:
+            continue
+        try:
+            absolute = urljoin(base, src).split("#", 1)[0]
+            parsed = urlparse(absolute)
+        except ValueError:
+            continue
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            continue
+        # Third-party hosts are outside the scope the user is authorized to test.
+        if not _is_external(base, absolute):
+            urls.setdefault(absolute)
+    return list(urls)
+
+
+def _fetch_first_party_scripts(ctx: ScanContext, soup: BeautifulSoup, base: str,
+                               result: CheckerResult) -> list[Script]:
+    if ctx.script_fetcher is None:
+        return []
+    urls = _first_party_script_urls(soup, base)
+    scripts = ctx.script_fetcher(urls[:MAX_SCRIPTS])
+    result.meta["scripts_found"] = len(urls)
+    result.meta["scripts_scanned"] = len(scripts)
+    truncated = sum(1 for sc in scripts if sc.truncated)
+    if truncated:
+        result.meta["scripts_truncated"] = truncated
+    return scripts
 
 
 def _link_rels(el) -> set[str]:
@@ -473,29 +543,58 @@ def _truncate(s: str, n: int) -> str:
     return s if len(s) <= n else s[:n] + "..."
 
 
-def _check_secrets(html: str, result: CheckerResult) -> None:
+def _is_firebase_web_key(html: str, start: int, end: int) -> bool:
+    if not FIREBASE_API_KEY_PREFIX_RE.search(html[max(0, start - 64):start]):
+        return False
+    open_ = html.rfind("{", max(0, start - FIREBASE_OBJECT_MAX_CHARS), start)
+    if open_ == -1 or "}" in html[open_:start]:
+        return False
+    close = html.find("}", end, end + FIREBASE_OBJECT_MAX_CHARS)
+    if close == -1:
+        return False
+    if FIREBASE_CONFIG_FIELD_RE.search(html, open_, close):
+        return True
+    return FIREBASE_INIT_RE.search(html[max(0, open_ - 64):open_]) is not None
+
+
+def _where(location: str | None) -> str:
+    return "" if location is None else f"  [in {location}]"
+
+
+def _check_secrets(docs: list[tuple[str | None, str]], result: CheckerResult) -> None:
     verified_hits: list[str] = []
-    for label, pat in HIGH_CONFIDENCE_SECRETS:
-        for m in pat.finditer(html):
-            verified_hits.append(f"{label}: {_truncate(m.group(0), 60)}")
-            if len(verified_hits) >= 15:
-                break
+    seen_verified: set[str] = set()
+    for location, text in docs:
+        for label, pat in HIGH_CONFIDENCE_SECRETS:
+            for m in pat.finditer(text):
+                if len(verified_hits) >= 15:
+                    break
+                if m.group(0) in seen_verified:
+                    continue
+                seen_verified.add(m.group(0))
+                verified_hits.append(f"{label}: {m.group(0)}{_where(location)}")
+    result.secrets += seen_verified
 
     jwt_critical: list[str] = []
     jwt_hints: list[str] = []
     seen_jwts: set[str] = set()
-    for m in JWT_PATTERN_RE.finditer(html):
-        jwt = m.group(0)
-        if jwt in seen_jwts:
-            continue
-        seen_jwts.add(jwt)
-        kind, payload = _classify_jwt(jwt)
-        if kind == "critical":
-            jwt_critical.append(f"JWT with secret claims: {_truncate(jwt, 60)}\n  payload: {payload[:200]}")
-        elif kind == "hint":
-            jwt_hints.append(f"JWT: {_truncate(jwt, 60)}\n  payload: {payload[:200]}")
-        if len(jwt_critical) + len(jwt_hints) >= 10:
-            break
+    for location, text in docs:
+        for m in JWT_PATTERN_RE.finditer(text):
+            if len(jwt_critical) + len(jwt_hints) >= 10:
+                break
+            jwt = m.group(0)
+            if jwt in seen_jwts:
+                continue
+            seen_jwts.add(jwt)
+            kind, payload = _classify_jwt(jwt)
+            if kind == "skip":
+                continue
+            payload = payload[:200]
+            result.secrets += [jwt, payload]
+            if kind == "critical":
+                jwt_critical.append(f"JWT with secret claims: {jwt}{_where(location)}\n  payload: {payload}")
+            else:
+                jwt_hints.append(f"JWT: {jwt}{_where(location)}\n  payload: {payload}")
 
     exposed = verified_hits + jwt_critical
     if exposed:
@@ -529,42 +628,51 @@ def _check_secrets(html: str, result: CheckerResult) -> None:
             )
         )
 
-    google_keys: list[str] = []
-    for m in GOOGLE_API_KEY_RE.finditer(html):
-        key = m.group(0)
-        if key not in google_keys:
-            google_keys.append(key)
-        if len(google_keys) >= 10:
-            break
+    # Classify per distinct key: a key used in a Firebase config is public everywhere it appears.
+    key_locations: dict[str, str | None] = {}
+    firebase_keys: set[str] = set()
+    for location, text in docs:
+        for m in GOOGLE_API_KEY_RE.finditer(text):
+            key = m.group(0)
+            key_locations.setdefault(key, location)
+            if key not in firebase_keys and _is_firebase_web_key(text, m.start(), m.end()):
+                firebase_keys.add(key)
+    google_keys = [k for k in key_locations if k not in firebase_keys][:10]
+    result.secrets += google_keys
     if google_keys:
         result.findings.append(
             Finding(
                 "source.secret.google_api_key_hint",
                 "Google API key in page source",
-                Severity.HIGH,
-                f"{len(google_keys)} Google API key(s) (AIza...) found. Browser keys for Maps, YouTube or "
-                f"Firebase are public by design and should be referrer-restricted; server keys for Cloud "
-                f"APIs must never be exposed. The two cannot be distinguished passively.",
+                Severity.LOW,
+                f"{len(google_keys)} Google API key(s) (AIza...) found. Browser keys for Maps or YouTube are "
+                f"public by design and only need referrer and API restrictions; server keys for Cloud APIs "
+                f"must never be exposed. The two cannot be distinguished passively.",
                 "Check each key in the Google Cloud Console. Restrict browser keys by HTTP referrer and "
                 "API; rotate any server key and move it to the backend.",
-                evidence="\n".join(google_keys),
+                evidence="\n".join(f"{k}{_where(key_locations[k])}" for k in google_keys),
                 confidence=Confidence.REQUIRES_MANUAL_VALIDATION,
             )
         )
 
     generic_hits: list[str] = []
-    for m in GENERIC_SECRET_RE.finditer(html):
-        if not _looks_like_real_secret(m.group(2)):
-            continue
-        generic_hits.append(f"{m.group(1)}: {_truncate(m.group(0), 80)}")
-        if len(generic_hits) >= 10:
-            break
+    seen_generic: set[str] = set()
+    for location, text in docs:
+        for m in GENERIC_SECRET_RE.finditer(text):
+            if len(generic_hits) >= 10:
+                break
+            value = m.group(2)
+            if value in seen_generic or GOOGLE_API_KEY_RE.fullmatch(value) or not _looks_like_real_secret(value):
+                continue
+            seen_generic.add(value)
+            generic_hits.append(f"{m.group(1)}: {value}{_where(location)}")
+    result.secrets += seen_generic
     if generic_hits:
         result.findings.append(
             Finding(
                 "source.secret.generic_hint",
                 "Possible hardcoded secret (key = value)",
-                Severity.HIGH,
+                Severity.MEDIUM,
                 f"{len(generic_hits)} high-entropy value(s) assigned to secret-like names (api_key, "
                 f"client_secret, access_token...). They may be real secrets or public configuration.",
                 "Review each value manually. Rotate and remove any real secret; ignore public identifiers.",
@@ -572,41 +680,6 @@ def _check_secrets(html: str, result: CheckerResult) -> None:
                 confidence=Confidence.REQUIRES_MANUAL_VALIDATION,
             )
         )
-
-
-def _parse_version(version: str) -> tuple[int, int, int] | None:
-    try:
-        parts = [int(p) for p in version.split(".")[:3]]
-    except ValueError:
-        return None
-    while len(parts) < 3:
-        parts.append(0)
-    return parts[0], parts[1], parts[2]
-
-
-def _library_advisory(lib: str, version: str) -> str | None:
-    v = _parse_version(version)
-    if v is None:
-        return None
-    if lib == "jquery":
-        if v >= (3, 5, 0):
-            return None
-        cves = ["CVE-2020-11022", "CVE-2020-11023"]
-        if v < (3, 4, 0):
-            cves.append("CVE-2019-11358")
-        if v < (3, 0, 0):
-            cves.append("CVE-2015-9251")
-        return f"XSS / prototype pollution ({', '.join(cves)}); upgrade to 3.5.0 or later"
-    if lib == "bootstrap":
-        if v < (3, 4, 1) or (4, 0, 0) <= v < (4, 1, 2):
-            return ("XSS in data attributes (CVE-2018-14040, CVE-2018-14041, CVE-2018-14042, "
-                    "CVE-2019-8331); upgrade to 3.4.1 or 4.3.1+")
-        if (4, 1, 2) <= v < (4, 3, 1):
-            return "XSS via tooltip/popover data-template (CVE-2019-8331); upgrade to 4.3.1+"
-        return None
-    if lib == "angularjs" and v[0] == 1:
-        return "AngularJS reached end of life in December 2021 and receives no security fixes"
-    return None
 
 
 def _detect_library(src: str) -> tuple[str, str] | None:
@@ -623,30 +696,61 @@ def _detect_library(src: str) -> tuple[str, str] | None:
     return None
 
 
-def _check_vulnerable_libs(soup: BeautifulSoup, result: CheckerResult) -> None:
+def _describe_vulnerable(repo: retirejs.Repository, component: str, version: str,
+                         vulns: list[retirejs.Vulnerability]) -> str:
+    ids: dict[str, None] = {}
+    for v in sorted(vulns, key=lambda v: not v.identifiers):
+        for ident in v.identifiers or ((_truncate(v.summary, 80),) if v.summary else ()):
+            ids.setdefault(ident)
+    shown = list(ids)[:MAX_LIB_IDENTIFIERS]
+    more = len(ids) - len(shown)
+    listed = ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+    top = max((v.severity for v in vulns), key=list(RETIRE_SEVERITY).index)
+    fixed = repo.fixed_version(component, version)
+    advice = f"upgrade to {fixed} or later" if fixed else "no fixed release is known; replace the library"
+    return f"{component} {version} [{top}]: {listed}; {advice}"
+
+
+def _check_vulnerable_libs(soup: BeautifulSoup, base: str, scripts: list[Script], result: CheckerResult) -> None:
+    repo = retirejs.load()
+    result.meta["retirejs_db"] = repo.date
     sources = [s["src"] for s in soup.find_all("script", src=True)]
     sources += [el["href"] for el in soup.find_all("link", href=True) if _link_rels(el) & SRI_LINK_RELS]
 
-    hits: list[str] = []
-    seen: set[tuple[str, str]] = set()
+    detections: list[tuple[str, str, str]] = []
     for src in sources:
+        try:
+            url = urljoin(base, src.strip())
+        except ValueError:
+            continue
+        detections += [(*found, src) for found in repo.scan_uri(url)]
         detected = _detect_library(src)
-        if detected is None:
+        if detected is not None:
+            detections.append((*detected, src))
+    for sc in scripts:
+        detections += [(*found, sc.url) for found in repo.scan_content(sc.text)]
+
+    hits: list[str] = []
+    severities: list[Severity] = []
+    seen: set[tuple[str, str]] = set()
+    for component, version, where in detections:
+        if (component, version) in seen:
             continue
-        lib, version = detected
-        advisory = _library_advisory(lib, version)
-        if advisory is None or (lib, version) in seen:
+        seen.add((component, version))
+        vulns = repo.vulnerabilities(component, version)
+        if not vulns:
             continue
-        seen.add((lib, version))
-        hits.append(f"{lib} {version}: {advisory}\n  {src}")
+        severities += [RETIRE_SEVERITY[v.severity] for v in vulns]
+        hits.append(f"{_describe_vulnerable(repo, component, version, vulns)}\n  {where}")
 
     if hits:
         result.findings.append(
             Finding(
                 "source.lib.outdated",
                 "Outdated JavaScript library with known vulnerabilities",
-                Severity.MEDIUM,
-                f"{len(hits)} library version(s) referenced in resource URLs have published advisories.",
+                max(severities, key=SEVERITY_RANK.__getitem__),
+                f"{len(hits)} library version(s) found in resource URLs or script contents match published "
+                f"advisories in the retire.js database ({repo.date}).",
                 "Upgrade the affected libraries and add a dependency audit (e.g. retire.js, npm audit) to CI.",
                 evidence="\n".join(hits),
                 confidence=Confidence.STRONG_INDICATOR,

@@ -6,7 +6,9 @@ import json
 import pytest
 from conftest import make_ctx, make_response
 
+from vbeye import retirejs
 from vbeye.checkers import source
+from vbeye.net import Script
 from vbeye.scoring import Confidence, Severity
 
 
@@ -180,6 +182,11 @@ def test_private_key_block_is_exposed_secret():
     assert "source.secret.exposed" in ids(r)
 
 
+def test_full_private_key_is_in_evidence():
+    pem = "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEabc+/=\n" * 50 + "-----END RSA PRIVATE KEY-----"
+    assert pem in finding(scan(f"<pre>{pem}</pre>"), "source.secret.exposed").evidence
+
+
 @pytest.mark.parametrize("value", [
     "your_api_key_goes_here_please",
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -199,7 +206,7 @@ def test_generic_secret_high_entropy_hint():
 def test_jwt_with_secret_claims_is_critical():
     jwt = make_jwt({"sub": "svc", "client_secret": "abc123"})
     r = scan(f"<script>var t='{jwt}';</script>")
-    assert "source.secret.exposed" in ids(r)
+    assert jwt in finding(r, "source.secret.exposed").evidence
     assert "source.secret.jwt_hint" not in ids(r)
 
 
@@ -218,8 +225,88 @@ def test_ambiguous_jwt_is_hint():
 def test_google_api_key_hint():
     key = "AIza" + "S" * 35
     f = finding(scan(f"<script>var k='{key}';</script>"), "source.secret.google_api_key_hint")
-    assert f.severity == Severity.HIGH
+    assert f.severity == Severity.LOW
     assert f.confidence == Confidence.REQUIRES_MANUAL_VALIDATION
+    assert f.evidence == key
+
+
+FIREBASE_KEY = "AIza" + "Fb7Rk2Wn9Xc4Vt6Hz1Jm-8Qs3Lp5Dg0YaUe"
+
+
+@pytest.mark.parametrize("config", [
+    f'var firebaseConfig = {{apiKey: "{FIREBASE_KEY}", authDomain: "demo-app.firebaseapp.com", '
+    f'projectId: "demo-app", messagingSenderId: "1234567890"}};',
+    f'firebase.initializeApp({{apiKey            : "{FIREBASE_KEY}", projectId: "demo"}});',
+    f'window.__CFG__ = {{"apiKey":"{FIREBASE_KEY}","authDomain":"demo.firebaseapp.com"}};',
+    f'var s = "{{\\"apiKey\\":\\"{FIREBASE_KEY}\\",\\"projectId\\":\\"demo\\"}}";',
+    f'firebase.initializeApp({{apiKey: "{FIREBASE_KEY}"}});',
+])
+def test_firebase_web_config_key_is_not_reported(config):
+    r = scan(f"<script>{config}</script>")
+    assert not {f.check_id for f in r.findings if f.check_id.startswith("source.secret.")}
+    assert all(FIREBASE_KEY not in (f.evidence or "") for f in r.findings)
+
+
+OTHER_GOOGLE_KEY = "AIza" + "Mm3Xq7Lp2Vz9Tb4Nk8Rw6Hy1Cd5Fg0Js2Ue"
+
+
+def test_google_key_near_firebase_marker_is_still_reported():
+    r = scan(f'<a href="https://demo.firebaseapp.com">login</a><script>var mapsKey="{OTHER_GOOGLE_KEY}";</script>')
+    f = finding(r, "source.secret.google_api_key_hint")
+    assert f.evidence == OTHER_GOOGLE_KEY
+
+
+def test_only_the_firebase_config_key_is_ignored():
+    page = (
+        f'<script>var firebaseConfig = {{apiKey: "{FIREBASE_KEY}", authDomain: "demo.firebaseapp.com"}};'
+        f'var maps = {{apiKey: "{OTHER_GOOGLE_KEY}", libraries: "places"}};</script>'
+    )
+    f = finding(scan(page), "source.secret.google_api_key_hint")
+    assert f.evidence == OTHER_GOOGLE_KEY
+
+
+def test_firebase_key_reused_far_from_its_config_is_not_reported():
+    page = (
+        f'<script>firebase.initializeApp({{apiKey: "{FIREBASE_KEY}", projectId: "demo"}});</script>'
+        + "<p>filler</p>" * 100
+        + f'<script>fetch("https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={FIREBASE_KEY}");</script>'
+    )
+    r = scan(page)
+    assert "source.secret.google_api_key_hint" not in ids(r)
+    assert all(FIREBASE_KEY not in (f.evidence or "") for f in r.findings)
+
+
+DASH_KEY = "AIza" + "Q8zR3kD9xVlM2pW7tBn4Hs6Yc1Fg5Ju0Ab-"
+
+
+def test_google_key_ending_in_dash_is_detected():
+    f = finding(scan(f"<script>var k='{DASH_KEY}';</script>"), "source.secret.google_api_key_hint")
+    assert f.evidence == DASH_KEY
+
+
+def test_google_key_ending_in_dash_is_not_generic_secret():
+    r = scan(f'<script>var cfg = {{apiKey: "{DASH_KEY}"}};</script>')
+    assert "source.secret.google_api_key_hint" in ids(r)
+    assert "source.secret.generic_hint" not in ids(r)
+
+
+def test_firebase_key_ending_in_dash_is_not_reported():
+    r = scan(f'<script>var firebaseConfig = {{apiKey: "{DASH_KEY}", projectId: "demo"}};</script>')
+    assert not {c for c in ids(r) if c.startswith("source.secret.")}
+
+
+def test_google_key_not_double_reported_as_generic_secret():
+    key = "AIza" + "Q8zR3kD9xVlM2pW7tBn4Hs6Yc1Fg5Ju0Abc"
+    r = scan(f'<script>var cfg = {{apiKey: "{key}"}};</script>')
+    assert "source.secret.google_api_key_hint" in ids(r)
+    assert "source.secret.generic_hint" not in ids(r)
+
+
+def test_generic_secret_is_medium():
+    value = "q8Zr3Kd9XvLm2Pw7TbN4Hs6Yc1Fg5Ju0"
+    f = finding(scan(f"<script>var cfg = {{api_key: '{value}'}};</script>"), "source.secret.generic_hint")
+    assert f.severity == Severity.MEDIUM
+    assert f.evidence == f"api_key: {value}"
 
 
 @pytest.mark.parametrize("src,vulnerable", [
@@ -228,12 +315,12 @@ def test_google_api_key_hint():
     ("https://cdnjs.cloudflare.com/ajax/libs/jquery/1.12.4/jquery.min.js", True),
     ("https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js", False),
     ("https://cdnjs.cloudflare.com/ajax/libs/twitter-bootstrap/3.4.0/js/bootstrap.min.js", True),
-    ("https://cdnjs.cloudflare.com/ajax/libs/twitter-bootstrap/3.4.1/js/bootstrap.min.js", False),
+    ("https://cdnjs.cloudflare.com/ajax/libs/twitter-bootstrap/3.4.1/js/bootstrap.min.js", True),
     ("https://cdn.jsdelivr.net/npm/bootstrap@4.3.0/dist/js/bootstrap.min.js", True),
     ("https://cdn.jsdelivr.net/npm/bootstrap@4.3.1/dist/js/bootstrap.min.js", False),
     ("https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js", False),
     ("https://ajax.googleapis.com/ajax/libs/angularjs/1.8.2/angular.min.js", True),
-    ("https://cdnjs.cloudflare.com/ajax/libs/jquery-ui/1.12.1/jquery-ui.min.js", False),
+    ("https://cdnjs.cloudflare.com/ajax/libs/jquery-ui/1.13.3/jquery-ui.min.js", False),
     ("https://www.example.com/js/jquery-migrate-1.4.1.min.js", False),
     ("https://cdnjs.cloudflare.com/ajax/libs/bootstrap-datepicker/1.9.0/js/bootstrap-datepicker.min.js", False),
     ("https://www.example.com/wp-includes/js/jquery/jquery.min.js?ver=3.4.1", True),
@@ -251,25 +338,59 @@ def test_library_detection_wp_stylesheet():
     assert "bootstrap 3.3.7" in f.evidence
 
 
+def lib_finding(src: str):
+    return finding(scan(f'<script src="{src}" integrity="sha384-x"></script>'), "source.lib.outdated")
+
+
 @pytest.mark.parametrize("version,expected", [
-    ("3.4.1", None),
     ("3.4.0", "CVE-2019-8331"),
     ("4.1.1", "CVE-2018-14040"),
     ("4.3.0", "CVE-2019-8331"),
-    ("4.3.1", None),
 ])
-def test_bootstrap_advisory_boundaries(version, expected):
-    advisory = source._library_advisory("bootstrap", version)
-    if expected is None:
-        assert advisory is None
-    else:
-        assert expected in advisory
+def test_bootstrap_advisories(version, expected):
+    f = lib_finding(f"https://cdn.jsdelivr.net/npm/bootstrap@{version}/dist/js/bootstrap.min.js")
+    assert expected in f.evidence
+    assert "upgrade to 4.3.1 or later" in f.evidence
 
 
-def test_jquery_advisory_boundary():
-    assert source._library_advisory("jquery", "3.5.0") is None
-    assert "CVE-2020-11022" in source._library_advisory("jquery", "3.4.1")
-    assert "CVE-2015-9251" in source._library_advisory("jquery", "2.2.4")
+def test_jquery_advisories_and_upgrade_target():
+    f = lib_finding("https://code.jquery.com/jquery-2.2.4.min.js")
+    assert f.severity == Severity.MEDIUM
+    assert {"CVE-2015-9251", "CVE-2019-11358", "CVE-2020-11022"} <= set(f.evidence.replace(",", " ").split())
+    assert "upgrade to 3.5.0 or later" in f.evidence
+
+
+def test_jquery_ui_is_not_reported_as_jquery():
+    f = lib_finding("https://cdnjs.cloudflare.com/ajax/libs/jquery-ui/1.12.1/jquery-ui.min.js")
+    assert f.evidence.startswith("jquery-ui 1.12.1 [medium]: CVE-2021-41182")
+    assert "upgrade to 1.13.2 or later" in f.evidence
+
+
+def test_end_of_life_library_has_no_upgrade_target():
+    f = lib_finding("https://ajax.googleapis.com/ajax/libs/angularjs/1.8.2/angular.min.js")
+    assert f.severity == Severity.HIGH
+    assert "no fixed release is known; replace the library" in f.evidence
+    assert " more;" in f.evidence
+
+
+def test_library_finding_names_the_database_date():
+    r = scan('<script src="https://code.jquery.com/jquery-3.4.1.min.js"></script>')
+    date = r.meta["retirejs_db"]
+    assert date and f"retire.js database ({date})" in finding(r, "source.lib.outdated").description
+
+
+def test_retire_severity_is_capped_at_high(monkeypatch):
+    repo = retirejs.Repository({"demo": {
+        "vulnerabilities": [
+            {"below": "1.5.0", "severity": "high", "identifiers": {"CVE": ["CVE-2000-0002"]}},
+            {"below": "2.0.0", "severity": "critical", "identifiers": {"CVE": ["CVE-2000-0001"]}},
+        ],
+        "extractors": {"filename": ["demo-(\u00a7\u00a7version\u00a7\u00a7)\\.js"]},
+    }})
+    monkeypatch.setattr(source.retirejs, "load", lambda: repo)
+    f = lib_finding("/js/demo-1.0.0.js")
+    assert f.severity == Severity.HIGH
+    assert f.evidence.startswith("demo 1.0.0 [critical]: CVE-2000-0002, CVE-2000-0001; upgrade to 2.0.0 or later")
 
 
 def test_stale_analytics():
@@ -301,3 +422,122 @@ def test_csrf_samesite_strict_session_is_info():
 def test_get_forms_do_not_trigger_csrf_hint():
     r = scan('<form method="get" action="/search"><input name="q"></form>')
     assert "source.csrf.hint" not in ids(r)
+
+
+PAGE = "https://www.example.com/"
+
+
+def scan_with_scripts(body: str, scripts: dict[str, str] | None = None, url: str = PAGE):
+    requested: list[str] = []
+
+    def fetcher(urls):
+        requested.extend(urls)
+        return [Script(u, scripts[u]) for u in urls if u in (scripts or {})]
+
+    ctx = make_ctx(url, response=make_response(url, body=body))
+    ctx.script_fetcher = fetcher
+    return source.run(ctx), requested
+
+
+def test_only_first_party_scripts_are_fetched():
+    body = (
+        '<script src="/static/app.js"></script>'
+        '<script src="/static/app.js#dup"></script>'
+        '<script src="https://cdn.example.com/vendor.js"></script>'
+        '<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>'
+        '<script type="module" src="/assets/index.js"></script>'
+        '<script type="text/template" src="/tpl/row.html"></script>'
+        '<script src="data:text/javascript,alert(1)"></script>'
+        '<link rel="modulepreload" href="/assets/chunk-a.js">'
+        '<link rel="preload" as="script" href="/assets/chunk-b.js">'
+        '<link rel="preload" as="style" href="/assets/site.css">'
+    )
+    _, requested = scan_with_scripts(body)
+    assert requested == [
+        "https://www.example.com/static/app.js",
+        "https://cdn.example.com/vendor.js",
+        "https://www.example.com/assets/index.js",
+        "https://www.example.com/assets/chunk-a.js",
+        "https://www.example.com/assets/chunk-b.js",
+    ]
+
+
+def test_script_count_is_capped():
+    body = "".join(f'<script src="/js/{i}.js"></script>' for i in range(source.MAX_SCRIPTS + 5))
+    r, requested = scan_with_scripts(body)
+    assert len(requested) == source.MAX_SCRIPTS
+    assert r.meta["scripts_found"] == source.MAX_SCRIPTS + 5
+
+
+def test_no_fetcher_means_no_script_requests():
+    r = scan('<script src="/static/app.js"></script>')
+    assert "scripts_found" not in r.meta
+
+
+def test_secret_in_bundle_is_reported_with_location():
+    js = "var e={region:'eu-west-1',accessKeyId:'AKIAABCDEFGHIJKLMNOP'};"
+    r, _ = scan_with_scripts('<script src="/static/app.js"></script>', {f"{PAGE}static/app.js": js})
+    f = finding(r, "source.secret.exposed")
+    assert f"[in {PAGE}static/app.js]" in f.evidence
+    assert r.meta["scripts_scanned"] == 1
+
+
+def test_secret_repeated_across_bundles_is_reported_once():
+    value = "q8Zr3Kd9XvLm2Pw7TbN4Hs6Yc1Fg5Ju0"
+    js = f'const c={{client_secret:"{value}"}};'
+    body = '<script src="/a.js"></script><script src="/b.js"></script>'
+    r, _ = scan_with_scripts(body, {f"{PAGE}a.js": js, f"{PAGE}b.js": js})
+    f = finding(r, "source.secret.generic_hint")
+    assert f.evidence.count("client_secret") == 1
+    assert f"[in {PAGE}a.js]" in f.evidence
+
+
+def test_firebase_config_in_bundle_covers_key_used_in_page():
+    js = f'const app=initializeApp({{apiKey:"{FIREBASE_KEY}",authDomain:"demo.firebaseapp.com",projectId:"demo"}});'
+    body = (
+        f'<script src="/main.js"></script>'
+        f'<script>fetch("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={FIREBASE_KEY}")</script>'
+    )
+    r, _ = scan_with_scripts(body, {f"{PAGE}main.js": js})
+    assert not {c for c in ids(r) if c.startswith("source.secret.")}
+
+
+def test_google_key_in_bundle_has_location():
+    js = f'var maps={{apiKey:"{OTHER_GOOGLE_KEY}"}};'
+    r, _ = scan_with_scripts('<script src="/maps.js"></script>', {f"{PAGE}maps.js": js})
+    f = finding(r, "source.secret.google_api_key_hint")
+    assert f.evidence == f"{OTHER_GOOGLE_KEY}  [in {PAGE}maps.js]"
+
+
+@pytest.mark.parametrize("banner,expected", [
+    ("/*! jQuery v3.4.1 | (c) JS Foundation and other contributors | jquery.org/license */", "jquery 3.4.1"),
+    ("/*!\n * jQuery JavaScript Library v1.12.4\n */", "jquery 1.12.4"),
+    ("/*!\n  * Bootstrap v4.3.0 (https://getbootstrap.com/)\n  */", "bootstrap 4.3.0"),
+    ("/**\n * @license AngularJS v1.8.2\n */", "angularjs 1.8.2"),
+    ("/*! jQuery v3.7.1 | (c) OpenJS Foundation and other contributors */", None),
+    ("/*! jQuery UI - v1.12.1 - 2016-09-14\n* http://jqueryui.com */", "jquery-ui 1.12.1"),
+    ("/**\n * @license\n * Lodash <https://lodash.com/>\n */\n;(function(){var VERSION = '4.17.15';", "lodash 4.17.15"),
+    ("/*! bootstrap-datepicker v1.9.0 */", None),
+])
+def test_library_version_banner_in_bundle(banner, expected):
+    js = banner + "\n!function(e){'use strict';}(window);"
+    r, _ = scan_with_scripts('<script src="/vendor.js"></script>', {f"{PAGE}vendor.js": js})
+    if expected is None:
+        assert "source.lib.outdated" not in ids(r)
+    else:
+        f = finding(r, "source.lib.outdated")
+        assert expected in f.evidence
+        assert f"{PAGE}vendor.js" in f.evidence
+
+
+def test_library_seen_in_url_and_banner_is_reported_once():
+    url = f"{PAGE}js/jquery-3.4.1.min.js"
+    r, _ = scan_with_scripts('<script src="/js/jquery-3.4.1.min.js"></script>', {url: "/*! jQuery v3.4.1 */"})
+    f = finding(r, "source.lib.outdated")
+    assert f.evidence.count("jquery 3.4.1") == 1
+
+
+def test_clean_page_with_scripts_mentions_them():
+    r, _ = scan_with_scripts('<script src="/app.js"></script>', {f"{PAGE}app.js": "console.log(1);"})
+    f = finding(r, "source.ok")
+    assert "1 first-party script(s)" in f.description

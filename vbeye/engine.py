@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -9,7 +10,8 @@ from urllib.parse import urlparse
 from vbeye import __version__
 from vbeye.checkers import headers, source, ssl
 from vbeye.context import ScanContext
-from vbeye.net import fetch
+from vbeye.net import fetch, fetch_scripts
+from vbeye.redact import redact as redact_results
 from vbeye.scoring import CheckerResult, Severity, compute_score
 
 CHECKERS: dict[str, Callable[[ScanContext], CheckerResult]] = {
@@ -82,6 +84,8 @@ def scan(
     skip: Iterable[str] = (),
     timeout: int = 15,
     user_agent: str | None = None,
+    scripts: bool = True,
+    redact: bool = False,
     on_module: ModuleCallback | None = None,
 ) -> ScanReport:
     url = normalize_target(target)
@@ -90,6 +94,8 @@ def scan(
     t_start = time.monotonic()
 
     ctx = ScanContext(url=url, timeout=timeout, page=fetch(url, timeout, user_agent))
+    if scripts and "source" not in skipped:
+        ctx.script_fetcher = functools.partial(fetch_scripts, timeout=timeout, user_agent=user_agent)
 
     for name, runner in CHECKERS.items():
         if name in skipped:
@@ -103,5 +109,7 @@ def scan(
             on_module(name, result, time.monotonic() - t0)
         report.results.append(result)
 
+    if redact:
+        redact_results(report.results)
     report.duration = time.monotonic() - t_start
     return report

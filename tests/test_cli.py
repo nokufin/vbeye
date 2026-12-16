@@ -84,6 +84,39 @@ def test_batch(stub_scan, tmp_path):
     assert (batch_dir / "bad_example.html").exists()
 
 
+@pytest.mark.parametrize("extra,expected", [
+    ([], (True, False)),
+    (["--no-scripts"], (False, False)),
+    (["--redact"], (True, True)),
+])
+def test_scan_flags_reach_scan(monkeypatch, tmp_path, extra, expected):
+    seen = []
+    monkeypatch.setattr(cli, "load_plugins", lambda: [])
+
+    def scan(target, **kw):
+        seen.append((kw["scripts"], kw["redact"]))
+        return fake_report(target)
+
+    monkeypatch.setattr(cli, "scan", scan)
+    monkeypatch.setattr(batch, "scan", scan)
+    targets = tmp_path / "targets.txt"
+    targets.write_text("a.example\n", encoding="utf-8")
+    run(["example.com", "--no-html", *extra], tmp_path)
+    run(["--batch", str(targets), "--no-html", *extra], tmp_path)
+    assert seen == [expected, expected]
+
+
+def test_secrets_are_printed_unwrapped_without_control_characters(monkeypatch, tmp_path, capsys):
+    key = "eyJ" + "a1B2" * 80
+    f = Finding("source.secret.exposed", "Secret", Severity.CRITICAL, "d", evidence=f"JWT: {key}  [in x.js]\n\x1b[2J")
+    monkeypatch.setattr(cli, "load_plugins", lambda: [])
+    monkeypatch.setattr(cli, "scan", lambda target, **kw: ScanReport(target, [CheckerResult("source", [f])]))
+    cli.main(["example.com", "--no-html", "--no-color", "--output-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert f"JWT: {key}  [in x.js]" in out
+    assert "\x1b" not in out
+
+
 def test_batch_missing_file(stub_scan, tmp_path):
     stub_scan()
     assert run(["--batch", str(tmp_path / "nope.txt")], tmp_path) == cli.EXIT_ERROR

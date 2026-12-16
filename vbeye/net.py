@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -14,6 +16,10 @@ BASE_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+SCRIPT_ACCEPT = "application/javascript, text/javascript, */*;q=0.1"
+MAX_SCRIPT_BYTES = 5 * 1024 * 1024
+SCRIPT_WORKERS = 4
 
 
 @dataclass
@@ -59,3 +65,47 @@ def fetch(url: str, timeout: int, user_agent: str | None = None) -> Page:
         page.blocked_by = page.final_host
         page.error = bot_protection_error_text(page.final_host)
     return page
+
+
+@dataclass
+class Script:
+    url: str
+    text: str
+    truncated: bool = False
+
+
+def fetch_script(url: str, timeout: int, user_agent: str | None = None,
+                 max_bytes: int = MAX_SCRIPT_BYTES) -> Script | None:
+    headers = {
+        "Accept": SCRIPT_ACCEPT,
+        "Accept-Language": BASE_HEADERS["Accept-Language"],
+        "User-Agent": user_agent or DEFAULT_USER_AGENT,
+    }
+    try:
+        # A redirect could lead to a third-party host.
+        with requests.get(url, timeout=timeout, allow_redirects=False, headers=headers, stream=True) as resp:
+            if resp.status_code != 200 or "html" in resp.headers.get("Content-Type", "").lower():
+                return None
+            chunks: list[bytes] = []
+            size = 0
+            truncated = False
+            for chunk in resp.iter_content(64 * 1024):
+                chunks.append(chunk)
+                size += len(chunk)
+                if size >= max_bytes:
+                    truncated = True
+                    break
+    except requests.RequestException:
+        return None
+
+    text = b"".join(chunks)[:max_bytes].decode("utf-8", errors="replace")
+    # Single-page apps answer unknown paths with index.html, sometimes labelled as JavaScript.
+    if text.lstrip().startswith("<"):
+        return None
+    return Script(url=url, text=text, truncated=truncated)
+
+
+def fetch_scripts(urls: Sequence[str], timeout: int, user_agent: str | None = None) -> list[Script]:
+    with ThreadPoolExecutor(max_workers=SCRIPT_WORKERS) as pool:
+        results = pool.map(lambda u: fetch_script(u, timeout, user_agent), urls)
+        return [s for s in results if s is not None]

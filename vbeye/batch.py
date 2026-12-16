@@ -59,7 +59,8 @@ def _scan_one(
 ) -> BatchItem:
     item = BatchItem(target=target)
     try:
-        item.report = scan(target, skip=args.skip, timeout=args.timeout, user_agent=args.user_agent)
+        item.report = scan(target, skip=args.skip, timeout=args.timeout, user_agent=args.user_agent,
+                           scripts=not args.no_scripts, redact=args.redact)
         written = write_outputs(
             item.report, args,
             output_dir=batch_dir, stem=slug(target), plugins=plugins, explicit_paths=False,

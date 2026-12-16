@@ -178,18 +178,19 @@ class TestProtocols:
         assert result.meta["enabled_protocols"] == ["TLS 1.2", "TLS 1.3"]
 
     @pytest.mark.parametrize(
-        ("attr", "severity"),
+        ("attr", "severity", "rfc"),
         [
-            ("ssl_2_0_cipher_suites", Severity.CRITICAL),
-            ("ssl_3_0_cipher_suites", Severity.HIGH),
-            ("tls_1_0_cipher_suites", Severity.MEDIUM),
-            ("tls_1_1_cipher_suites", Severity.MEDIUM),
+            ("ssl_2_0_cipher_suites", Severity.CRITICAL, "RFC 6176"),
+            ("ssl_3_0_cipher_suites", Severity.HIGH, "RFC 7568"),
+            ("tls_1_0_cipher_suites", Severity.MEDIUM, "RFC 8996"),
+            ("tls_1_1_cipher_suites", Severity.MEDIUM, "RFC 8996"),
         ],
     )
-    def test_deprecated_protocols(self, attr, severity):
+    def test_deprecated_protocols(self, attr, severity, rfc):
         result = self._eval(**{attr: _suites(MODERN)})
         finding = _finding(result, f"ssl.protocol.{attr}")
         assert finding.severity == severity
+        assert rfc in finding.description
 
     def test_missing_tls13(self):
         result = self._eval(tls_1_3_cipher_suites=EMPTY)

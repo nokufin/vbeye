@@ -11,7 +11,6 @@ BOT_PROTECTION_DOMAINS = (
     "akamai-bm.com",
     "kasada.io",
     "shieldsquare.net",
-    "f5.com/check",
 )
 
 

@@ -12,10 +12,10 @@ warnings.filterwarnings("ignore", module=r"sslyze\.")
 NAME = "ssl"
 
 DEPRECATED_PROTOCOLS = {
-    "ssl_2_0_cipher_suites": ("SSLv2", Severity.CRITICAL),
-    "ssl_3_0_cipher_suites": ("SSLv3", Severity.HIGH),
-    "tls_1_0_cipher_suites": ("TLS 1.0", Severity.MEDIUM),
-    "tls_1_1_cipher_suites": ("TLS 1.1", Severity.MEDIUM),
+    "ssl_2_0_cipher_suites": ("SSLv2", Severity.CRITICAL, "RFC 6176"),
+    "ssl_3_0_cipher_suites": ("SSLv3", Severity.HIGH, "RFC 7568"),
+    "tls_1_0_cipher_suites": ("TLS 1.0", Severity.MEDIUM, "RFC 8996"),
+    "tls_1_1_cipher_suites": ("TLS 1.1", Severity.MEDIUM, "RFC 8996"),
 }
 
 WEAK_CIPHER_SCAN_ATTRS = {
@@ -310,7 +310,7 @@ def _accepted(sr, attr: str) -> list:
 
 def _eval_protocols(sr, result: CheckerResult) -> None:
     enabled: list[str] = []
-    for attr, (label, severity) in DEPRECATED_PROTOCOLS.items():
+    for attr, (label, severity, rfc) in DEPRECATED_PROTOCOLS.items():
         if _accepted(sr, attr):
             enabled.append(label)
             result.findings.append(
@@ -318,8 +318,8 @@ def _eval_protocols(sr, result: CheckerResult) -> None:
                     f"ssl.protocol.{attr}",
                     f"Deprecated protocol enabled: {label}",
                     severity,
-                    f"The server accepts {label}, which has known cryptographic weaknesses "
-                    f"(e.g. POODLE, BEAST) and is deprecated (RFC 8996).",
+                    f"The server accepts {label}, which has known cryptographic weaknesses and is "
+                    f"deprecated ({rfc}).",
                     f"Disable {label}; allow only TLS 1.2 and TLS 1.3.",
                     confidence=Confidence.VERIFIED,
                 )

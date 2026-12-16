@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.0
+
+### Added
+- The source module downloads up to 20 first-party JavaScript files the page loads and searches them for secrets and vulnerable libraries. Third-party hosts are not requested. `--no-scripts` turns this off.
+- Library detection uses the retire.js database (78 libraries) instead of three hardcoded ones.
+- Secrets found in the page or its scripts are printed in the terminal.
+- `--redact` masks the found secrets in the terminal and in every report.
+
+### Changed
+- Google API keys found in a Firebase web configuration are no longer reported. They are public by design.
+- Other Google API keys are reported as LOW, requiring manual validation.
+- `source.secret.generic_hint` is now MEDIUM.
+- `source.lib.outdated` ranges from LOW to HIGH, following the worst retire.js advisory, instead of always MEDIUM.
+- Keys and tokens appear in full in the evidence. They were cut at 60 to 80 characters.
+
+### Fixed
+- A Google API key was reported twice, as `google_api_key_hint` and as `generic_hint`. Two HIGH findings for a public Firebase key could push a site to grade F.
+- Google API keys ending in `-` were not detected.
+- PHP 8.2 was reported as end-of-life while it still had security support. The check now uses the end dates.
+- SSLv2 and SSLv3 findings cited RFC 8996, which only covers TLS 1.0 and 1.1.
+- The version of a supported PHP release in `X-Powered-By` was not reported.
+- Removed a bot-protection entry that could never match.
+
 ## 1.1.0
 
 ### Added

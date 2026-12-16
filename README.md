@@ -4,7 +4,7 @@
 
 vbeye audits the externally visible security posture of a website: HTTP security headers, cookies, TLS configuration and the delivered page source. It produces a weighted score and an A-F grade, plus HTML and JSON reports. Every finding has a confidence level, so you can tell observed facts from heuristics.
 
-vbeye is passive. It sends one HTTP GET and a set of TLS handshakes. It does no fuzzing, payload injection, brute forcing or crawling.
+vbeye is passive. It sends one HTTP GET for the page, up to 20 GETs for the page's own JavaScript files, and a set of TLS handshakes. It does no fuzzing, payload injection, brute forcing or crawling. Use `--no-scripts` to send only the page request.
 
 ```
 $ vbeye example.com
@@ -28,7 +28,7 @@ $ vbeye example.com
 - **Headers**: HSTS, CSP (including `frame-ancestors`), X-Frame-Options, X-Content-Type-Options, Referrer-Policy and Permissions-Policy. Also checks HTTP→HTTPS redirects, cross-host redirects, software version disclosure and end-of-life PHP.
 - **Cookies**: parses `Set-Cookie` attributes, classifies session cookies and recognizes CSRF double-submit cookies.
 - **TLS** (via [sslyze](https://github.com/nabla-c0d3/sslyze)): protocol support from SSLv2 to TLS 1.3, weak cipher suites, certificate trust, expiry, hostname match and key strength.
-- **Source**: mixed content, missing Subresource Integrity, insecure forms, leaked secrets (with entropy and JWT-payload filtering), outdated JavaScript libraries matched by version and CVE, HTML comment leaks and CSRF token hints.
+- **Source**: mixed content, missing Subresource Integrity, insecure forms, leaked secrets (with entropy and JWT-payload filtering), vulnerable JavaScript libraries (using the [retire.js](https://github.com/RetireJS/retire.js) database), HTML comment leaks and CSRF token hints.
 - **Bot-protection awareness**: if the target redirects to a bot-management or WAF challenge page (Cloudflare, DataDome, Imperva, Akamai, PerimeterX, Kasada and others), the scan aborts instead of reporting on the challenge page.
 - **Batch mode**: scans many targets in parallel and writes a CSV summary.
 - **CI-friendly**: JSON output and an exit code you can tune with `--fail-on`.
@@ -57,6 +57,12 @@ pip install -e ".[dev]"
 pytest
 ```
 
+To update the bundled retire.js database:
+
+```bash
+python scripts/update_retirejs.py
+```
+
 ## Usage
 
 ```
@@ -70,10 +76,12 @@ vbeye [options] --batch FILE
 | `--skip MODULE ...` | Skip one or more modules: `headers`, `ssl`, `source`. |
 | `-t, --timeout SEC` | Network timeout in seconds (default 15). |
 | `-A, --user-agent UA` | Custom User-Agent header. |
+| `--no-scripts` | Do not download the page's JavaScript files; scan only the page itself. |
 | `-o, --output FILE` | HTML report path for a single target. |
 | `--output-dir DIR` | Directory for generated reports (default `./reports`). |
 | `--json [FILE]` | Write JSON results. The path is optional. |
 | `--no-html` | Do not write an HTML report. |
+| `--redact` | Mask the secrets vbeye found in the terminal and in every report. |
 | `-q, --quiet` | Print only the result line and output paths. |
 | `--no-color` | Disable colored output. |
 | `--fail-on LEVEL` | Exit with code 1 if any finding is at or above `critical`, `high` (default), `medium` or `low`. Use `never` to always exit 0. |
@@ -101,6 +109,8 @@ vbeye --batch targets.txt -c 8 --json            # parallel batch scan
 | JSON | `./reports/<host>_<timestamp>.json` when `--json` is given without a path. |
 | Batch | `./reports/batch_<timestamp>/` holds one report per target and `summary.csv`. The CSV is sorted by grade, worst first. |
 
+Reports contain the keys and tokens vbeye found in full, so they can be located and revoked. Use `--redact` when the report goes to someone else.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -126,7 +136,7 @@ Check IDs are stable and appear in every output format.
 | `headers.xcto.missing` | LOW |
 | `headers.referrer.missing` / `.weak` | LOW |
 | `headers.permissions.missing` | INFO |
-| `headers.tech.php_eol` | CRITICAL (≤ 8.0) / HIGH (8.1, 8.2) |
+| `headers.tech.php_eol` | CRITICAL (≤ 8.0) / HIGH (8.1 and later, once security support ends) |
 | `headers.disclosure.<header>` | LOW when a version is disclosed, INFO otherwise |
 | `headers.cookie.session_flags` | CRITICAL when both Secure and HttpOnly are missing, HIGH when one is missing |
 | `headers.cookie.flags` | LOW; MEDIUM for `SameSite=None` without `Secure` |
@@ -160,13 +170,17 @@ vbeye scans the host the site finally redirects to. The TLS scan runs even when 
 | `source.form.password_on_http` | CRITICAL |
 | `source.mixed_content` | HIGH |
 | `source.form.http_action` | HIGH |
-| `source.secret.jwt_hint` / `.google_api_key_hint` / `.generic_hint` | HIGH, requires manual validation |
+| `source.secret.jwt_hint` | HIGH, requires manual validation |
+| `source.lib.outdated` | LOW to HIGH, following the worst retire.js advisory. Critical advisories count as HIGH. |
+| `source.secret.generic_hint` | MEDIUM, requires manual validation |
 | `source.sri.missing` | MEDIUM |
-| `source.lib.outdated` | MEDIUM. jQuery < 3.5.0, Bootstrap < 3.4.1 or 4.0-4.3.0, AngularJS 1.x. |
+| `source.secret.google_api_key_hint` | LOW, requires manual validation. Keys in a Firebase web configuration are public by design and are not reported. |
 | `source.mixed_content.protocol_relative` | LOW |
 | `source.inline_handlers` / `source.comments.leak` / `source.tech.stale_analytics` | LOW |
 | `source.csrf.hint` | LOW (INFO with `SameSite=Strict` session cookies) |
 | `source.inline_scripts` / `source.form.autocomplete_off` | INFO |
+
+Secrets and libraries are also searched in the scripts the page loads from its own registrable domain, so `cdn.example.com` counts for `www.example.com`. At most 20 scripts are downloaded, up to 5 MB each. Scripts on other domains are never requested; only their URLs are checked for library versions.
 
 ## Confidence levels
 
@@ -235,3 +249,5 @@ Use vbeye only against systems you own, or that you have written permission to a
 ## License
 
 [MIT](LICENSE)
+
+vbeye bundles the [retire.js](https://github.com/RetireJS/retire.js) vulnerability repository (`vbeye/data/retirejs/jsrepository.json`), Copyright Erlend Oftedal, licensed under the [Apache License 2.0](vbeye/data/retirejs/LICENSE.md). `vbeye/retirejs.py` is a port of its matching code.

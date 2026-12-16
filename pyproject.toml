@@ -49,6 +49,9 @@ version = { attr = "vbeye.__version__" }
 where = ["."]
 include = ["vbeye*"]
 
+[tool.setuptools.package-data]
+vbeye = ["data/retirejs/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
